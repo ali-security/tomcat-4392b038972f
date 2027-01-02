@@ -91,10 +91,15 @@ public class TestHttp2Section_5_1 extends Http2TestBase {
 
         // Then try sending some data (which should fail)
         sendData(3, new byte[] {});
+        /*
+         * The stream has already been reset by the client so the server must not send a reset in response to the
+         * invalid frame (RFC 9113, sections 5.1 and 5.4.2). The ping acknowledgement confirms that the DATA frame has
+         * been processed.
+         */
+        sendPing();
         parser.readFrame();
 
-        Assert.assertTrue(output.getTrace(),
-                output.getTrace().startsWith("3-RST-[" + Http2Error.STREAM_CLOSED.getCode() + "]"));
+        Assert.assertEquals("0-Ping-Ack-[0,0,0,0,0,0,0,0]\n", output.getTrace());
     }
 
 
@@ -296,9 +301,14 @@ public class TestHttp2Section_5_1 extends Http2TestBase {
 
         // Reset stream 3 (client cancel)
         sendRst(3, Http2Error.NO_ERROR.getCode());
-        // Client reset triggers both a read error and a write error which in turn trigger two server resets
+        /*
+         * The client reset triggers both a read error and a write error. The stream has already been reset by the
+         * client so the server must not send a reset (RFC 9113, section 5.1). The ping acknowledgement confirms that
+         * the reset has been processed.
+         */
+        sendPing();
         parser.readFrame();
-        Assert.assertEquals("3-RST-[5]\n", output.getTrace());
+        Assert.assertEquals("0-Ping-Ack-[0,0,0,0,0,0,0,0]\n", output.getTrace());
         output.clearTrace();
 
         // Open up the connection window.

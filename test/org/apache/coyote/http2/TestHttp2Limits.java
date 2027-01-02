@@ -74,6 +74,49 @@ public class TestHttp2Limits extends Http2TestBase {
     }
 
 
+    /*
+     * A client may trigger stream resets from the server with invalid frames (here a WINDOW_UPDATE with a zero
+     * increment) rather than by sending RST_STREAM frames itself. A reset sent by the server must increase the overhead
+     * count in the same way as a reset received from the client else the overhead protection is bypassed.
+     */
+    @Test
+    public void testServerResetOverheadLimits() throws Exception {
+        http2Connect();
+        String errMsg = sm.getString("upgradeHandler.tooMuchOverhead", "\\p{XDigit}++").replace("[", "\\[");
+        String overHeadMsgRegx = "0-Goaway-\\[\\d++]-\\[11]-\\[" + errMsg + "]";
+
+        for (int i = 0; i < 20; i++) {
+            int streamId = 3 + i * 2;
+            try {
+                // A valid request reduces the overhead count
+                sendEmptyGetRequest(streamId);
+                parser.readFrame();
+                if (output.getTrace().matches(overHeadMsgRegx)) {
+                    // Test passed
+                    return;
+                }
+                parser.readFrame();
+                Assert.assertEquals(getEmptyResponseTrace(streamId), output.getTrace());
+                output.clearTrace();
+
+                // An invalid frame for the stream triggers a reset from the server
+                sendWindowUpdate(streamId, 0);
+                parser.readFrame();
+                Assert.assertEquals(streamId + "-RST-[" + Http2Error.PROTOCOL_ERROR.getCode() + "]\n",
+                        output.getTrace());
+                output.clearTrace();
+            } catch (IOException ioe) {
+                // Server closed connection before client has a chance to read
+                // the Goaway frame. Treat this as a pass.
+                return;
+            }
+        }
+
+        // Test failed
+        Assert.fail("Connection not closed down");
+    }
+
+
     @Test
     public void testHeaderLimits1x128() throws Exception {
         // Well within limits
