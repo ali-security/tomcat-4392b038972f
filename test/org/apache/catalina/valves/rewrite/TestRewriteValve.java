@@ -91,6 +91,65 @@ public class TestRewriteValve extends TomcatBaseTest {
         doTestRewrite("RewriteRule ^/b/(.*) /b/../a/$1", "/b/%255A", "/b/../a/%255A");
     }
 
+    @Test
+    public void testChainMatch() throws Exception {
+        // The first rule matches so the chained (second) rule is applied to the result
+        doTestRewrite("RewriteRule ^/a(.*) /b$1 [C]\n" +
+                "RewriteRule ^/b(.*) /c$1", "/a/x", "/c/x");
+    }
+
+    @Test
+    public void testChainHeadNoMatch() throws Exception {
+        // The first rule does not match so the whole chain, including the
+        // terminal rule that would otherwise match, must be skipped. If the
+        // terminal rule were incorrectly applied the request would be rewritten
+        // to /W/x.
+        doTestRewrite("RewriteRule ^/never(.*) /c$1 [C]\n" +
+                "RewriteRule ^/c(.*) /W$1", "/c/x", "/c/x");
+    }
+
+    @Test
+    public void testChainMiddleNoMatch() throws Exception {
+        // The first rule matches but the second (chained) rule does not, so the
+        // rest of the chain, including the terminal rule, must be skipped and
+        // the result of the first rule is retained. If the terminal rule were
+        // incorrectly applied the request would be rewritten to /W/y.
+        doTestRewrite("RewriteRule ^/a(.*) /c$1 [C]\n" +
+                "RewriteRule ^/nomatch(.*) /x$1 [C]\n" +
+                "RewriteRule ^/c(.*) /W$1", "/a/y", "/c/y");
+    }
+
+    @Test
+    public void testChainHeadNoMatchUnterminated() throws Exception {
+        // The first rule does not match so the whole chain must be skipped,
+        // even when the last rule of the chain also has the chain flag set
+        // (i.e. there is no terminal rule). If the chained rule were
+        // incorrectly applied the request would be rewritten to /W/x.
+        doTestRewrite("RewriteRule ^/never(.*) /c$1 [C]\n" +
+                "RewriteRule ^/c(.*) /W$1 [C]", "/c/x", "/c/x");
+    }
+
+    @Test
+    public void testChainMiddleNoMatchUnterminated() throws Exception {
+        // The first rule matches but the second (chained) rule does not, so the
+        // rest of the chain must be skipped even when there is no terminal
+        // rule. If the last chained rule were incorrectly applied the request
+        // would be rewritten to /W/y.
+        doTestRewrite("RewriteRule ^/a(.*) /c$1 [C]\n" +
+                "RewriteRule ^/nomatch(.*) /x$1 [C]\n" +
+                "RewriteRule ^/c(.*) /W$1 [C]", "/a/y", "/c/y");
+    }
+
+    @Test
+    public void testNextFlagRestartsAtFirstRule() throws Exception {
+        // The [N] flag restarts rule processing at the first rule, so the
+        // first rule must be applied to the result of the second rule. If
+        // processing restarted at the second rule the first rule would be
+        // skipped and the request would be left as /deny/x.
+        doTestRewrite("RewriteRule ^/deny(.*) /W$1\n" +
+                "RewriteRule ^/start(.*) /deny$1 [N]", "/start/x", "/W/x");
+    }
+
     // BZ 57863
     @Test
     public void testRewriteMap01() throws Exception {
@@ -838,6 +897,58 @@ public class TestRewriteValve extends TomcatBaseTest {
     @Test
     public void testMultiLine002() throws Exception {
         doTestRewrite("RewriteRule /dummy /a\nRewriteRule /a /c [L]", "/dummy", "/c");
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void testRewriteRuleNegativeSkip() throws Exception {
+        doTestRewrite("RewriteRule /b/.* /c [S=-1]", "/b/a.html", "/c");
+    }
+
+    @Test(timeout = 30000)
+    public void testRewriteRuleNextLoopIsBounded() throws Exception {
+        // Two next rules [N] rewriting back and forth, never reaching a
+        // state at which rewriting stops by itself
+        String config = "RewriteRule ^/c/x$ /c/y [N]\n" + "RewriteRule ^/c/y$ /c/x [N]\n";
+
+        // Rewriting must stop after a bounded number of rounds and the
+        // request must complete. It must fail closed rather than be
+        // dispatched with a URL that the remaining rules have not seen.
+        Assert.assertEquals(500, doTestNextRounds(config, "/c/x"));
+    }
+
+    private static final String NEXT_THEN_FORBIDDEN =
+            "RewriteRule ^/c/a/(.*)$ /c/$1 [N]\n" + "RewriteRule ^/c/secret$ - [F]\n";
+
+    @Test(timeout = 30000)
+    public void testRewriteRuleNextWithinBoundThenForbidden() throws Exception {
+        // The next rule converges, needing one round per path segment, and
+        // the later forbidden rule applies to the final URL
+        Assert.assertEquals(403, doTestNextRounds(NEXT_THEN_FORBIDDEN, "/c/" + "a/".repeat(10) + "secret"));
+    }
+
+    @Test(timeout = 30000)
+    public void testRewriteRuleNextBeyondBoundDoesNotBypassForbidden() throws Exception {
+        // Beyond the bound the request must not reach the servlet with a
+        // URL that the forbidden rule has not been applied to
+        Assert.assertEquals(500, doTestNextRounds(NEXT_THEN_FORBIDDEN, "/c/" + "a/".repeat(1100) + "secret"));
+    }
+
+    private int doTestNextRounds(String config, String path) throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        Context ctx = getProgrammaticRootContext();
+
+        RewriteValve rewriteValve = new RewriteValve();
+        ctx.getPipeline().addValve(rewriteValve);
+        rewriteValve.setConfiguration(config);
+
+        Tomcat.addServlet(ctx, "snoop", new SnoopServlet());
+        ctx.addServletMappingDecoded("/c/*", "snoop");
+
+        tomcat.start();
+
+        ByteChunk res = new ByteChunk();
+        return methodUrl("http://localhost:" + getPort() + path, res, DEFAULT_CLIENT_TIMEOUT_MS, null, null,
+                "GET", true);
     }
 
     private void doTestRewrite(String config, String request, String expectedURI) throws Exception {
