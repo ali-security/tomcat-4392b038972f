@@ -30,10 +30,18 @@ import java.nio.file.FileVisitor;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 import jakarta.servlet.ServletContext;
 import jakarta.servlet.ServletException;
@@ -64,6 +72,7 @@ import org.apache.catalina.webresources.StandardRoot;
 import org.apache.coyote.http11.Http11NioProtocol;
 import org.apache.tomcat.util.buf.ByteChunk;
 import org.apache.tomcat.util.collections.CaseInsensitiveKeyMap;
+import org.apache.tomcat.util.res.StringManager;
 import org.apache.tomcat.util.scan.StandardJarScanFilter;
 import org.apache.tomcat.util.scan.StandardJarScanner;
 
@@ -923,5 +932,122 @@ public abstract class TomcatBaseTest extends LoggingBaseTest {
         for (Session session : sessions) {
             session.setMaxInactiveInterval(newIntervalSecs);
         }
+    }
+
+
+    /**
+     * Captures the log records written to the given loggers while it is attached.
+     */
+    public static class LogCapture implements AutoCloseable {
+        protected final Level level;
+        protected final String[] loggerNames;
+        protected final List<LogRecord> logRecords = Collections.synchronizedList(new ArrayList<>());
+        protected final Map<Logger, Level> previousLevelsOfLoggersMap = new IdentityHashMap<>();
+        // Hold references to the loggers so their configuration is not lost when they are garbage collected
+        protected final List<Logger> loggers = new ArrayList<>();
+        private volatile boolean installed = false;
+        protected final Handler handler = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                logRecords.add(record);
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() throws SecurityException {
+                logRecords.clear();
+            }
+        };
+
+        public LogCapture(Level level, String... loggerNames) {
+            this.level = level;
+            this.loggerNames = loggerNames;
+        }
+
+        public void attach() {
+            if (!installed) {
+                for (String name : loggerNames) {
+                    Logger logger = Logger.getLogger(name);
+                    loggers.add(logger);
+                    logger.addHandler(handler);
+                    if (level != null) {
+                        previousLevelsOfLoggersMap.put(logger, logger.getLevel());
+                        logger.setLevel(level);
+                    }
+                }
+                installed = true;
+            }
+        }
+
+        public boolean containsText(CharSequence s) {
+            synchronized (logRecords) {
+                for (LogRecord record : logRecords) {
+                    if (record.getMessage() != null && record.getMessage().contains(s)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+
+        public boolean hasException(Class<? extends Throwable> type) {
+            synchronized (logRecords) {
+                for (LogRecord record : logRecords) {
+                    Throwable t = record.getThrown();
+                    while (t != null) {
+                        if (type.isInstance(t)) {
+                            return true;
+                        }
+                        t = t.getCause();
+                    }
+                }
+                return false;
+            }
+        }
+
+        @Override
+        public void close() throws Exception {
+            for (Logger l : loggers) {
+                try {
+                    l.removeHandler(handler);
+                } catch (Throwable ignore) {
+                }
+            }
+            for (Map.Entry<Logger, Level> entry : previousLevelsOfLoggersMap.entrySet()) {
+                try {
+                    entry.getKey().setLevel(entry.getValue());
+                } catch (Throwable ignore) {
+                }
+            }
+            previousLevelsOfLoggersMap.clear();
+            loggers.clear();
+        }
+    }
+
+
+    public static LogCapture attachLogCapture(Level level, String... loggerNames) {
+        LogCapture logCapture = new LogCapture(level, loggerNames);
+        logCapture.attach();
+        return logCapture;
+    }
+
+
+    /**
+     * Returns the localized key in a LocalStrings.properties file.
+     *
+     * @param packagePath The package that contains LocalStrings.properties, e.g. 'org.apache.catalina.startup'
+     * @param key         The key to find, e.g. 'versionLoggerListener.serverInfo.server.built'
+     *
+     * @return The prefix before the first argument placeholder and if no placeholder, returns the whole formatted
+     *             string.
+     */
+    public static String getKeyFromPropertiesFile(String packagePath, String key) {
+        StringManager sm = StringManager.getManager(packagePath, Locale.getDefault());
+        String formatted = sm.getString(key, "XXX");
+        int insertIndex = formatted.indexOf("XXX");
+        return (insertIndex == -1) ? formatted : formatted.substring(0, insertIndex);
     }
 }

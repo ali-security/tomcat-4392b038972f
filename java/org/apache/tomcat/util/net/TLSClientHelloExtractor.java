@@ -33,7 +33,8 @@ import org.apache.tomcat.util.res.StringManager;
 
 /**
  * This class extracts the SNI host name and ALPN protocols from a TLS
- * client-hello message.
+ * client-hello message. The client-hello message may be split across more than
+ * one TLS record.
  */
 public class TLSClientHelloExtractor {
 
@@ -48,6 +49,11 @@ public class TLSClientHelloExtractor {
     private final List<String> clientRequestedProtocols;
 
     private static final int TLS_RECORD_HEADER_LEN = 5;
+    private static final int TLS_RECORD_TYPE_HANDSHAKE = 22;
+
+    // Message type followed by the size of the message
+    private static final int TLS_HANDSHAKE_HEADER_LEN = 4;
+    private static final int TLS_HANDSHAKE_SIZE_LEN = 3;
 
     private static final int TLS_EXTENSION_SERVER_NAME = 0;
     private static final int TLS_EXTENSION_ALPN = 16;
@@ -100,34 +106,50 @@ public class TLSClientHelloExtractor {
                 return;
             }
 
-            if (!isAllRecordAvailable(netInBuffer)) {
+            // Next two bytes (unsigned) are the size of the record. We need all of it.
+            int recordSize = netInBuffer.getChar();
+            if (!isAvailable(netInBuffer, recordSize)) {
                 result = handleIncompleteRead(netInBuffer);
                 return;
             }
+            // The buffer may contain further records. They must not be read as part of this one.
+            netInBuffer.limit(netInBuffer.position() + recordSize);
 
             if (!isClientHello(netInBuffer)) {
                 return;
             }
 
-            if (!isAllClientHelloAvailable(netInBuffer)) {
-                // Client hello didn't fit into single TLS record.
-                // Treat this as not present.
-                log.warn(sm.getString("sniExtractor.clientHelloTooBig"));
-                return;
+            // Next three bytes (unsigned) are the size of the client hello. We need all of it.
+            ByteBuffer clientHello = netInBuffer;
+            int clientHelloSize = readClientHelloSize(clientHello);
+            if (clientHelloSize < 0 || !isAvailable(clientHello, clientHelloSize)) {
+                // The client hello continues in the next record. Start again with all of the data received.
+                netInBuffer.limit(pos);
+                netInBuffer.position(0);
+                ExtractorResult splitResult = findSplitClientHello(netInBuffer);
+                if (splitResult != ExtractorResult.COMPLETE) {
+                    result = splitResult;
+                    return;
+                }
+                clientHello = joinSplitClientHello(netInBuffer);
+                clientHelloSize = readClientHelloSize(clientHello);
             }
+            // There may be further messages after the client hello. They must not be read as part of the client hello.
+            int clientHelloEnd = clientHello.position() + clientHelloSize;
+            clientHello.limit(clientHelloEnd);
 
             // Protocol Version
-            String legacyVersion = readProtocol(netInBuffer);
+            String legacyVersion = readProtocol(clientHello);
             // Random
-            skipBytes(netInBuffer, 32);
+            skipBytes(clientHello, 32);
             // Session ID (single byte for length)
-            skipBytes(netInBuffer, (netInBuffer.get() & 0xFF));
+            skipBytes(clientHello, (clientHello.get() & 0xFF));
 
             // Cipher Suites
             // (2 bytes for length, each cipher ID is 2 bytes)
-            int cipherCount = netInBuffer.getChar() / 2;
+            int cipherCount = clientHello.getChar() / 2;
             for (int i = 0; i < cipherCount; i++) {
-                char cipherId = netInBuffer.getChar();
+                char cipherId = clientHello.getChar();
                 Cipher c = Cipher.valueOf(cipherId);
                 // Some clients transmit grease values (see RFC 8701)
                 if (c == null) {
@@ -139,36 +161,39 @@ public class TLSClientHelloExtractor {
             }
 
             // Compression methods (single byte for length)
-            skipBytes(netInBuffer, (netInBuffer.get() & 0xFF));
+            skipBytes(clientHello, (clientHello.get() & 0xFF));
 
-            if (!netInBuffer.hasRemaining()) {
+            if (!clientHello.hasRemaining()) {
                 // No more data means no extensions present
                 return;
             }
 
             // Extension length
-            skipBytes(netInBuffer, 2);
+            int extensionsLength = clientHello.getChar();
+            if (clientHello.position() + extensionsLength > clientHelloEnd) {
+                throw new IllegalArgumentException(sm.getString("sniExtractor.extensions.invalidLength"));
+            }
             // Read the extensions until we run out of data or find the data
             // we need
-            while (netInBuffer.hasRemaining() && (sniValue == null ||
+            while (clientHello.hasRemaining() && (sniValue == null ||
                     clientRequestedApplicationProtocols.isEmpty() || clientRequestedProtocols.isEmpty())) {
                 // Extension type is two byte
-                char extensionType = netInBuffer.getChar();
+                char extensionType = clientHello.getChar();
                 // Extension size is another two bytes
-                char extensionDataSize = netInBuffer.getChar();
+                char extensionDataSize = clientHello.getChar();
                 switch (extensionType) {
                 case TLS_EXTENSION_SERVER_NAME: {
-                    sniValue = readSniExtension(netInBuffer);
+                    sniValue = readSniExtension(clientHello);
                     break;
                 }
                 case TLS_EXTENSION_ALPN:
-                    readAlpnExtension(netInBuffer, clientRequestedApplicationProtocols);
+                    readAlpnExtension(clientHello, clientRequestedApplicationProtocols);
                     break;
                 case TLS_EXTENSION_SUPPORTED_VERSION:
-                    readSupportedVersions(netInBuffer, clientRequestedProtocols);
+                    readSupportedVersions(clientHello, clientRequestedProtocols);
                     break;
                 default: {
-                    skipBytes(netInBuffer, extensionDataSize);
+                    skipBytes(clientHello, extensionDataSize);
                 }
                 }
             }
@@ -268,7 +293,7 @@ public class TLSClientHelloExtractor {
 
     private static boolean isTLSHandshake(ByteBuffer bb) {
         // For a TLS client hello the first byte must be 22 - handshake
-        if (bb.get() != 22) {
+        if (bb.get() != TLS_RECORD_TYPE_HANDSHAKE) {
             return false;
         }
         // Next two bytes are major/minor version. We need at least 3.1.
@@ -339,25 +364,90 @@ public class TLSClientHelloExtractor {
     }
 
 
-    private static boolean isAllRecordAvailable(ByteBuffer bb) {
-        // Next two bytes (unsigned) are the size of the record. We need all of
-        // it.
-        int size = bb.getChar();
-        return isAvailable(bb, size);
-    }
-
-
     private static boolean isClientHello(ByteBuffer bb) {
         // Client hello is handshake type 1
         return bb.get() == 1;
     }
 
 
-    private static boolean isAllClientHelloAvailable(ByteBuffer bb) {
-        // Next three bytes (unsigned) are the size of the client hello. We need
-        // all of it.
-        int size = ((bb.get() & 0xFF) << 16) + ((bb.get() & 0xFF) << 8) + (bb.get() & 0xFF);
-        return isAvailable(bb, size);
+    private static int readClientHelloSize(ByteBuffer bb) {
+        if (!isAvailable(bb, TLS_HANDSHAKE_SIZE_LEN)) {
+            // The record ends before the end of the size
+            return -1;
+        }
+        // Three bytes (unsigned) are the size of the client hello
+        return ((bb.get() & 0xFF) << 16) + ((bb.get() & 0xFF) << 8) + (bb.get() & 0xFF);
+    }
+
+
+    /*
+     * Looks for the end of a client hello that is split across more than one record. The buffer must be positioned at
+     * the start of the first record. If the client hello is complete, the position of the buffer will be the end of the
+     * record that contains the end of the client hello.
+     *
+     * This only reads the record headers and the size of the client hello so that nothing is copied each time that more
+     * data is received.
+     */
+    private static ExtractorResult findSplitClientHello(ByteBuffer bb) {
+        // The type and the size of the client hello
+        int messageHeader = 0;
+        int messageHeaderRead = 0;
+        // The rest of the client hello, along with anything that follows it in the last record
+        int messageDataSize = 0;
+
+        while (messageHeaderRead < TLS_HANDSHAKE_HEADER_LEN || messageDataSize < (messageHeader & 0xFFFFFF)) {
+            if (!isAvailable(bb, TLS_RECORD_HEADER_LEN)) {
+                return handleIncompleteRead(bb);
+            }
+            int recordType = bb.get() & 0xFF;
+            if (recordType != TLS_RECORD_TYPE_HANDSHAKE) {
+                /*
+                 * Not permitted. Treat this as not present and leave it to the TLS implementation, which will process
+                 * the same data, to reject it.
+                 */
+                if (log.isDebugEnabled()) {
+                    log.debug(sm.getString("sniExtractor.clientHelloInterrupted", Integer.toString(recordType)));
+                }
+                return ExtractorResult.NOT_PRESENT;
+            }
+            // Record version
+            skipBytes(bb, 2);
+            int recordSize = bb.getChar();
+            if (!isAvailable(bb, recordSize)) {
+                return handleIncompleteRead(bb);
+            }
+            int recordEnd = bb.position() + recordSize;
+            while (messageHeaderRead < TLS_HANDSHAKE_HEADER_LEN && bb.position() < recordEnd) {
+                messageHeader = (messageHeader << 8) + (bb.get() & 0xFF);
+                messageHeaderRead++;
+            }
+            messageDataSize += recordEnd - bb.position();
+            bb.position(recordEnd);
+        }
+        return ExtractorResult.COMPLETE;
+    }
+
+
+    /*
+     * Copies the content of the records before the current position to a new buffer. The new buffer will be positioned
+     * at the size of the client hello, which follows the message type.
+     */
+    private static ByteBuffer joinSplitClientHello(ByteBuffer bb) {
+        ByteBuffer result = ByteBuffer.allocate(bb.position());
+        bb.flip();
+        int end = bb.limit();
+        while (bb.position() < end) {
+            // Record type and version
+            skipBytes(bb, 3);
+            int recordSize = bb.getChar();
+            bb.limit(bb.position() + recordSize);
+            result.put(bb);
+            bb.limit(end);
+        }
+        result.flip();
+        // Message type
+        skipBytes(result, 1);
+        return result;
     }
 
 
@@ -398,7 +488,11 @@ public class TLSClientHelloExtractor {
         char serverNameSize = bb.getChar();
         byte[] serverNameBytes = new byte[serverNameSize];
         bb.get(serverNameBytes);
-        return new String(serverNameBytes, StandardCharsets.UTF_8).toLowerCase(Locale.ENGLISH);
+        String result = new String(serverNameBytes, StandardCharsets.UTF_8).toLowerCase(Locale.ENGLISH);
+        if (result.endsWith(".")) {
+            throw new IllegalArgumentException(sm.getString("sniExtractor.host.invalid.trailingPeriod", result));
+        }
+        return result;
     }
 
 

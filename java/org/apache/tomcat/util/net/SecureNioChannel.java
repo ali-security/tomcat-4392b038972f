@@ -236,6 +236,24 @@ public class SecureNioChannel extends NioChannel {
 
 
     /*
+     * Returns a view of the data received so far that is limited to the amount of data that may be used to read the
+     * client hello. The network input buffer may be larger than that if an earlier connection used this channel. The
+     * limit must not depend on that else the SSLHostConfig selected would depend on the channel used.
+     *
+     * The initial size of the buffer is always available, even if sniParseLimit is smaller.
+     */
+    private ByteBuffer getClientHelloBuffer() {
+        int size = Math.min(netInBuffer.capacity(), Math.max(DEFAULT_NET_BUFFER_SIZE, endpoint.getSniParseLimit()));
+        ByteBuffer clientHelloBuffer = netInBuffer.duplicate();
+        clientHelloBuffer.position(0);
+        clientHelloBuffer.limit(size);
+        clientHelloBuffer = clientHelloBuffer.slice();
+        clientHelloBuffer.position(Math.min(netInBuffer.position(), size));
+        return clientHelloBuffer;
+    }
+
+
+    /*
      * Peeks at the initial network bytes to determine if the SNI extension is
      * present and, if it is, what host name has been requested. Based on the
      * provided host name, configure the SSLEngine for this connection.
@@ -253,7 +271,7 @@ public class SecureNioChannel extends NioChannel {
             // Reached end of stream before SNI could be processed.
             return -1;
         }
-        TLSClientHelloExtractor extractor = new TLSClientHelloExtractor(netInBuffer);
+        TLSClientHelloExtractor extractor = new TLSClientHelloExtractor(getClientHelloBuffer());
 
         while (extractor.getResult() == ExtractorResult.UNDERFLOW &&
                 netInBuffer.capacity() < endpoint.getSniParseLimit()) {
@@ -267,20 +285,25 @@ public class SecureNioChannel extends NioChannel {
             if (sc.read(netInBuffer) < 0) {
                 return -1;
             }
-            extractor = new TLSClientHelloExtractor(netInBuffer);
+            extractor = new TLSClientHelloExtractor(getClientHelloBuffer());
         }
 
         String hostName = null;
         List<Cipher> clientRequestedCiphers = null;
         List<String> clientRequestedApplicationProtocols = null;
+        List<String> clientRequestedProtocols = null;
+        List<String> clientRequestedCipherNames = null;
         switch (extractor.getResult()) {
         case COMPLETE:
             hostName = extractor.getSNIValue();
+            socketWrapper.setSniHostName(hostName);
             clientRequestedApplicationProtocols =
                     extractor.getClientRequestedApplicationProtocols();
             //$FALL-THROUGH$ to set the client requested ciphers
         case NOT_PRESENT:
             clientRequestedCiphers = extractor.getClientRequestedCiphers();
+            clientRequestedProtocols = extractor.getClientRequestedProtocols();
+            clientRequestedCipherNames = extractor.getClientRequestedCipherNames();
             break;
         case NEED_READ:
             return SelectionKey.OP_READ;
@@ -291,6 +314,9 @@ public class SecureNioChannel extends NioChannel {
             }
             hostName = endpoint.getDefaultSSLHostConfigName();
             clientRequestedCiphers = Collections.emptyList();
+            clientRequestedApplicationProtocols = Collections.emptyList();
+            clientRequestedProtocols = Collections.emptyList();
+            clientRequestedCipherNames = Collections.emptyList();
             break;
         case NON_SECURE:
             netOutBuffer.clear();
@@ -309,10 +335,8 @@ public class SecureNioChannel extends NioChannel {
 
         // Populate additional TLS attributes obtained from the handshake that
         // aren't available from the session
-        additionalTlsAttributes.put(SSLSupport.REQUESTED_PROTOCOL_VERSIONS_KEY,
-                extractor.getClientRequestedProtocols());
-        additionalTlsAttributes.put(SSLSupport.REQUESTED_CIPHERS_KEY,
-                extractor.getClientRequestedCipherNames());
+        additionalTlsAttributes.put(SSLSupport.REQUESTED_PROTOCOL_VERSIONS_KEY, clientRequestedProtocols);
+        additionalTlsAttributes.put(SSLSupport.REQUESTED_CIPHERS_KEY, clientRequestedCipherNames);
 
         // Ensure the application buffers (which have to be created earlier) are
         // big enough.
